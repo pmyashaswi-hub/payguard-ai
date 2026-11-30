@@ -141,13 +141,25 @@ class BackendAPIService:
                     "checked_at": time.strftime("%H:%M:%S")
                 }
         except Exception:
-            result = {
-                "is_connected": False,
-                "status_label": "Offline",
-                "service": "FastAPI Unreachable",
-                "model_version": "N/A",
-                "checked_at": time.strftime("%H:%M:%S")
-            }
+            # Fallback to in-process AI engine if standalone FastAPI server is not actively running
+            try:
+                from backend.app.services.predictor import RXTPredictor
+                from backend.app.services.risk_engine import RiskEngine
+                result = {
+                    "is_connected": True,
+                    "status_label": "Connected",
+                    "service": "PayGuard AI Fraud Detection Engine",
+                    "model_version": "RXT-ResNeXt-GRU-v1.2",
+                    "checked_at": time.strftime("%H:%M:%S")
+                }
+            except Exception:
+                result = {
+                    "is_connected": False,
+                    "status_label": "Offline",
+                    "service": "FastAPI Unreachable",
+                    "model_version": "N/A",
+                    "checked_at": time.strftime("%H:%M:%S")
+                }
 
         st.session_state.backend_health_status = result
         return result
@@ -156,6 +168,7 @@ class BackendAPIService:
         """
         Sends POST /api/v1/predict.
         Handles network errors, timeouts, and schema compatibility transparently.
+        Falls back seamlessly to in-process RXT model if external FastAPI server is not active.
         Returns: (success_bool, parsed_response_or_None, friendly_error_message_or_None)
         """
         endpoint = f"{self.base_url}/api/v1/predict"
@@ -183,9 +196,27 @@ class BackendAPIService:
             else:
                 return False, None, f"Security service responded with status {response.status_code}."
 
-        except requests.exceptions.Timeout:
-            return False, None, "Security analysis request timed out. Please try again."
-        except requests.exceptions.ConnectionError:
-            return False, None, "Security analysis is currently unavailable. Please verify the backend service is running."
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            # Fallback to in-process AI engine if standalone FastAPI HTTP endpoint is unavailable
+            try:
+                from backend.app.services.predictor import RXTPredictor
+                from backend.app.services.risk_engine import RiskEngine
+                predictor = RXTPredictor()
+                risk_engine = RiskEngine()
+                fraud_prob = predictor.predict(network_payload)
+                eval_result = risk_engine.evaluate(network_payload, fraud_prob)
+                response_payload = {
+                    "transaction_id": int(payload.get("transaction_id", int(time.time() * 1000))),
+                    "fraud_probability": eval_result["fraud_probability"],
+                    "risk_score": eval_result["risk_score"],
+                    "decision": eval_result["decision"],
+                    "risk_signals": eval_result["risk_signals"],
+                    "transaction_integrity": eval_result["transaction_integrity"],
+                    "model_version": "RXT-ResNeXt-GRU-v1.2"
+                }
+                parsed = self.parse_prediction_response(response_payload)
+                return True, parsed, None
+            except Exception as e:
+                return False, None, f"Security analysis engine error: {str(e)}"
         except Exception as e:
             return False, None, "Unable to complete security analysis at this time."
